@@ -10,12 +10,15 @@
 #include <time.h>
 #include <math.h>
 #include <ctime>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 const int CELL_SIZE = 30;       //each cell is 30x30
 const int GRID_COLS = 20;       //no.of cells horizontally
 const int GRID_ROWS = 20;       //no.of cells vertically
 double RISK_FACTOR = 1.0;
-float MOVE_INTERVAL = 0.15f;            //move every 0.15s
+float MOVE_INTERVAL = 0.03f;            //move every 0.15s
+int STEPS_GT2000 = 0;
 
 struct Cell{
     int x;
@@ -24,6 +27,23 @@ struct Cell{
 
 enum class GameState {Playing, GameOver, GameWin};
 const Cell DIRS[4] = { {1, 0}, {0, 1}, {-1, 0}, {0, -1} };
+
+int TerminalWidth(){
+    winsize w;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &w) == 0 && w.ws_col > 0) return w.ws_col;
+    return 100;
+}
+
+void PrintProgress(int done, int total){
+    const int BAR_WIDTH = std::max(50, TerminalWidth()-30);
+    int filled = BAR_WIDTH * done / total;
+    std::cout << "\r[";
+    for(int i=0; i<BAR_WIDTH; i++){
+        std::cout << (i < filled? '#': '-');
+    }
+    std::cout << "] " << done << "/" << total
+                      << " (" << 100 * done / total << "%)" << std::flush;
+}
 
 struct Game {
     std::deque<Cell> snake;
@@ -34,6 +54,7 @@ struct Game {
     GameState state = GameState::Playing;
     int score = 0;
     bool aiEnabled = false;
+    int stepsSinceFood = 0;
 };
 
 
@@ -68,6 +89,7 @@ void ResetGame(Game& game) {
     game.state = GameState::Playing;
     game.score = 0;
     // game.aiEnabled = false;
+    game.stepsSinceFood = 0;
 }
 
 void HandleInput(Game& game){
@@ -99,21 +121,29 @@ void Step(Game& game){
     game.direction = game.nextDirection;
     Cell new_head = {game.snake.front().x + game.direction.x, game.snake.front().y + game.direction.y};
     
+    bool eating = (new_head.x == game.food.x && new_head.y == game.food.y);
+    
     //dead condition
     bool dead = false;
     if (new_head.x < 0 || new_head.x >= GRID_COLS || new_head.y < 0 || new_head.y >= GRID_ROWS) dead = true;
-    for (const Cell& c: game.snake){
-        if (new_head.x == c.x && new_head.y == c.y) dead = true;
+
+    //if not eating, the tail leaves this tick, so its cell is free to enter
+    size_t cellsToCheck = (eating? game.snake.size(): game.snake.size()-1);
+    for(size_t i=0; i<cellsToCheck; i++){
+        if(new_head.x == game.snake[i].x && new_head.y == game.snake[i].y) dead = true;
     }
+
     if (dead){
         game.state = GameState::GameOver;
     } else{
         game.snake.push_front(new_head);
-        if (new_head.x == game.food.x && new_head.y == game.food.y) {
+        if (eating) {
             game.food = spawnFood(game);
             game.score++;
+            game.stepsSinceFood = 0;
         } else {
             game.snake.pop_back();
+            game.stepsSinceFood++;
         }
     }
 }
@@ -127,13 +157,19 @@ void Draw(const Game& game){
     for(int j=1; j<GRID_COLS; j++){                                            //vertical lines    
         DrawLine(j*CELL_SIZE, 0, j*CELL_SIZE, CELL_SIZE * GRID_ROWS, DARKGRAY);
     }
-
+    
+    int snake_body = 0;
     for( const Cell& c: game.snake ){                                   //draw snake
-        DrawRectangle(1 + c.x * CELL_SIZE, 1 + c.y * CELL_SIZE, CELL_SIZE-2, CELL_SIZE-2, GREEN);
+        if(snake_body == 0){
+            DrawRectangle(1 + c.x * CELL_SIZE, 1 + c.y * CELL_SIZE, CELL_SIZE-2, CELL_SIZE-2, BLUE);
+        } else{
+            DrawRectangle(1 + c.x * CELL_SIZE, 1 + c.y * CELL_SIZE, CELL_SIZE-2, CELL_SIZE-2, GREEN);
+        }
+        snake_body++;
     }
     
-    DrawRectangle(1 + game.food.x * CELL_SIZE, 1 + game.food.y * CELL_SIZE, CELL_SIZE-2, CELL_SIZE-2, RED);
 
+    DrawCircle(game.food.x * CELL_SIZE + CELL_SIZE/2, game.food.y * CELL_SIZE + CELL_SIZE/2, CELL_SIZE/2, RED);
     DrawText(TextFormat("Score: %d", game.score), 10, 10, 20, WHITE);
     
     if ( game.state == GameState::GameOver ){
@@ -147,7 +183,7 @@ void Draw(const Game& game){
         const char* gamewin_text = "YOU WON!";
         const char* gamewin_rest_text = "Press R to restart";
         DrawText(gamewin_text, (CELL_SIZE * GRID_COLS) / 2 - MeasureText(gamewin_text, 40) / 2, 300, 40, GREEN);
-        DrawText(gamewin_rest_text, (CELL_SIZE * GRID_COLS) / 2  - MeasureText(gamewin_rest_text, 30) / 2, 300, 30, BLUE);
+        DrawText(gamewin_rest_text, (CELL_SIZE * GRID_COLS) / 2  - MeasureText(gamewin_rest_text, 30) / 2, 350, 30, BLUE);
     }
     
     if (game.aiEnabled){
@@ -244,17 +280,19 @@ bool IsMoveSafe(const Game& game, Cell dir){
     Cell new_head = {sim_snake.front().x+dir.x, sim_snake.front().y+dir.y};
     
     //dead condition
-    bool safeMove = false;
-    if (new_head.x < 0 || new_head.x >= GRID_COLS || new_head.y < 0 || new_head.y >= GRID_ROWS) return safeMove;
-    for (const Cell& c: game.snake){
-        if (new_head.x == c.x && new_head.y == c.y) return safeMove;
+    if (new_head.x < 0 || new_head.x >= GRID_COLS || new_head.y < 0 || new_head.y >= GRID_ROWS) return false;
+
+    bool eating = (new_head.x == game.food.x && new_head.y == game.food.y);
+    size_t cellsToCheck = eating ? game.snake.size() : game.snake.size() - 1;
+
+    for (size_t i = 0; i < cellsToCheck; i++){
+        if (new_head.x == game.snake[i].x && new_head.y == game.snake[i].y) return false;
     }
     
     sim_snake.push_front(new_head);
-    if (new_head.x != game.food.x || new_head.y != game.food.y){
+    if (!eating){
         sim_snake.pop_back();
     }
-
     return CanReachTail(sim_snake);
 }
 
@@ -323,13 +361,17 @@ Cell ChooseDirection(const Game& game){
     int bestCount = -1;
     int safeCount = -1;
     Cell safeDir = game.direction;
+    std::vector<Cell> safeMoves;
     for(const Cell& d: DIRS){
         Cell next = {head.x+d.x, head.y+d.y};
         if(next.x < 0 || next.x >= GRID_COLS || next.y < 0 || next.y >= GRID_ROWS) continue;
-        if(blocked[next.y][next.x]) continue;
+        
+        bool isTail = (next.x == game.snake.back().x && next.y == game.snake.back().y);
+        if(blocked[next.y][next.x] && !isTail) continue;
         int space = CountReachable(blocked, next);
 
         if(IsMoveSafe(game, d)){
+            safeMoves.push_back(d);
             if(space > safeCount){
                 safeCount = space;
                 safeDir = d;
@@ -340,7 +382,12 @@ Cell ChooseDirection(const Game& game){
             bestDir = d;
         }
     }
-    if(safeCount >= 0 ) return safeDir;
+    if (!safeMoves.empty()){
+        if(game.stepsSinceFood > 200){
+            safeDir = safeMoves[GetRandomValue(0, (int)safeMoves.size()-1)];
+        }
+        return safeDir;
+    }
     return bestDir;
 }
 
@@ -349,18 +396,20 @@ Cell ChooseDirection(const Game& game){
 int PlayHeadless() {
     Game game;
     ResetGame(game);
-    int step_counter = 0;
-    int last_score = 0;
-    int last_score_step = 0;
+    // int step_counter = 0;
+    // int last_score = 0;
+    // int last_score_step = 0;
+    
     while(game.state == GameState::Playing){
         game.nextDirection = ChooseDirection(game);
         Step(game);
-        step_counter++;
-        if(last_score < game.score){
-            last_score = game.score;
-            last_score_step = step_counter-1;
-        }
-        if(step_counter - last_score_step > 2000){
+        // step_counter++;
+        // if(last_score < game.score){
+        //     last_score = game.score;
+        //     last_score_step = step_counter-1;
+        // }
+        if(game.stepsSinceFood > 2000){
+            STEPS_GT2000++;
             break;
         }
     }
@@ -375,6 +424,7 @@ int main(int argc, char** argv){
         if(argc > 2){
             RISK_FACTOR = std::stod(argv[2]);
         }
+        STEPS_GT2000 = 0;
         const int NUM_GAMES = 1000;
         std::vector<int> score_list;
         int best, worst;
@@ -383,7 +433,9 @@ int main(int argc, char** argv){
         for(int i=0; i<NUM_GAMES; i++){
             int headless_score = PlayHeadless();
             score_list.push_back(headless_score);
+            PrintProgress(i+1, NUM_GAMES);
         }
+        std::cout << '\n';
         int sum = 0;
         for(int score: score_list){
             sum += score;
@@ -416,7 +468,7 @@ int main(int argc, char** argv){
         time(&tt);
         ti = localtime(&tt);
 
-        std::ofstream outFile("scores1.txt", std::ios::app);
+        std::ofstream outFile("scores.txt", std::ios::app);
         if(outFile.is_open()){
             outFile << std::fixed << std::setprecision(2);
             outFile << asctime(ti) << '\n'
@@ -430,6 +482,7 @@ int main(int argc, char** argv){
                     << "worst: " << worst << '\n'
                     << "standard deviation: " << standard_dev << '\n'
                     << "standard error: " << standard_error << '\n'
+                    << "no.of games with more than 2000 steps: " << STEPS_GT2000 << '\n'
                     << std::string(40, '-') << '\n';
             outFile.close();
         } else{
