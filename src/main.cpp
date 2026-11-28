@@ -17,7 +17,7 @@ const int CELL_SIZE = 30;       //each cell is 30x30
 const int GRID_COLS = 20;       //no.of cells horizontally
 const int GRID_ROWS = 20;       //no.of cells vertically
 double RISK_FACTOR = 1.0;
-float MOVE_INTERVAL = 0.03f;            //move every 0.15s
+float MOVE_INTERVAL = 0.15f;            //move every 0.15s
 int STEPS_GT2000 = 0;
 
 struct Cell{
